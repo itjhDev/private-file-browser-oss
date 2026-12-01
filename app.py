@@ -650,8 +650,51 @@ def manage(path):
             with db() as c:
                 c.execute('INSERT INTO shares VALUES (?,?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),path,expires,f'{p.stat().st_dev}:{p.stat().st_ino}'))
                 c.execute('INSERT INTO share_dates VALUES (?,?)',(hashlib.sha256(token.encode()).hexdigest(),int(time.time())))
-            link=os.environ.get('PFB_PUBLIC_URL', '').rstrip('/') + url_for('browse',path=path,key=token)
-            return page('分享链接已生成','<p>请复制链接，密钥只显示一次。持有链接的人可读取分享范围内的内容。</p><textarea id="share-link" aria-label="分享链接" readonly style="width:100%">{{link}}</textarea><div class="toolbar"><button class="primary" id="copy-link" type="button">复制链接</button><span id="copy-status" role="status"></span></div><script>document.getElementById("copy-link").addEventListener("click",async()=>{const link=document.getElementById("share-link"),status=document.getElementById("copy-status");try{await navigator.clipboard.writeText(link.value);status.textContent="已复制"}catch{link.select();status.textContent="请复制已选中的链接"}})</script><p><a href="{{url_for(\'shares\')}}">分享管理</a></p>',link=link)
+            base = os.environ.get('PFB_PUBLIC_URL', '').rstrip('/')
+            link = base + url_for('browse', path=path, key=token)
+            download = base + url_for('browse', path=path, key=token, download=1) if p.is_file() else None
+            return page('分享链接已生成', """
+<style>
+.share-result{display:grid;gap:14px;max-width:760px}
+.share-card{padding:14px;border:1px solid #dce5f2;border-radius:12px;background:#f7faff}
+.share-card h2{font-size:15px;margin:0 0 4px}
+.share-card p{margin:0 0 12px}
+.share-copy{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.share-copy input{flex:1 1 240px}
+.share-copy button{white-space:nowrap}
+</style>
+<div class="share-result">
+<p class="muted">持有链接的人可读取分享范围内的内容。</p>
+{% for id,title,hint,url,action in [('share-link','分享链接','打开浏览或预览页面',link,'复制分享链接'),('download-link','下载链接','打开后直接下载文件',download,'复制下载链接')] %}
+{% if url %}
+<div class="share-card">
+<h2><label for="{{id}}">{{title}}</label></h2><p class="muted">{{hint}}</p>
+<div class="share-copy"><input id="{{id}}" value="{{url}}" readonly spellcheck="false">
+<button class="primary" type="button" data-copy="{{id}}">{{action}}</button></div>
+</div>
+{% endif %}
+{% endfor %}
+{% if not download %}<small>文件夹分享支持浏览和逐个下载文件。</small>{% endif %}
+<div id="copy-status" role="status"></div>
+<a href="{{url_for('shares')}}">返回分享管理</a>
+</div>
+<script>
+for (const button of document.querySelectorAll('[data-copy]')) {
+    button.addEventListener('click', async () => {
+        const field = document.getElementById(button.dataset.copy);
+        const status = document.getElementById('copy-status');
+        try {
+            await navigator.clipboard.writeText(new URL(field.value, window.location.origin).href);
+            status.textContent = button.dataset.copy === 'download-link' ? '下载链接已复制' : '分享链接已复制';
+        } catch {
+            field.focus();
+            field.select();
+            status.textContent = '请手动复制已选中的链接';
+        }
+    });
+}
+</script>
+""", link=link, download=download)
         with (STATE_DIR/'edit.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
             p=resolve(path); old_parent=parent_rel(p)
