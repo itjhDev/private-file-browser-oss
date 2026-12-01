@@ -80,7 +80,7 @@ sudo certbot renew --dry-run
 在 Ubuntu 终端执行以下命令。安装时会提示输入域名和已有的共享目录。
 
 ```bash
-curl -fsSLo /tmp/pfb-bootstrap.sh https://raw.githubusercontent.com/itjhDev/private-file-browser-oss/main/bootstrap.sh && sudo bash /tmp/pfb-bootstrap.sh install
+f=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/itjhDev/private-file-browser-oss/main/bootstrap.sh -o "$f" && sudo bash "$f"
 ```
 
-更新时将末尾的 `install` 改为 `update`。更新默认沿用当前部署配置。
+脚本自动识别首次安装或更新。更新默认沿用当前部署配置。
