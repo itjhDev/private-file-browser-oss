@@ -74,3 +74,13 @@ sudo certbot renew --dry-run
 ## 验证范围
 
 当前源码已进行 Python 和 Shell 静态语法检查。运行中的 Flask 接口及 Ubuntu 实机部署需要安装依赖并在目标环境验证；本仓库不包含真实服务器凭据。
+
+## 从 GitHub 安装或更新
+
+在 Ubuntu 终端执行以下命令。安装时会提示输入域名和已有的共享目录。
+
+```bash
+curl -fsSLo /tmp/pfb-bootstrap.sh https://raw.githubusercontent.com/itjhDev/private-file-browser-oss/main/bootstrap.sh && sudo bash /tmp/pfb-bootstrap.sh install
+```
+
+更新时将末尾的 `install` 改为 `update`。更新默认沿用当前部署配置。
