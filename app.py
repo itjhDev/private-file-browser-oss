@@ -1,0 +1,440 @@
+import os, hmac, json, mimetypes, hashlib, tempfile, fcntl, re, stat, secrets
+from pathlib import Path
+from datetime import datetime
+from flask import Flask, request, abort, render_template_string, send_file, url_for, redirect, jsonify, g, session
+
+app = Flask(__name__)
+app.config.update(MAX_CONTENT_LENGTH=520*1024*1024, MAX_FORM_MEMORY_SIZE=4*1024*1024)
+ROOT = Path(os.environ.get('ROOT_DIR', '/work/files')).resolve(strict=True)
+KEY = os.environ['ACCESS_KEY']
+if len(KEY) < 32:
+    raise RuntimeError('ACCESS_KEY too short')
+WRITE_KEY = os.environ.get('WRITE_KEY', '')
+if WRITE_KEY and (len(WRITE_KEY)<32 or WRITE_KEY==KEY): raise RuntimeError('Invalid WRITE_KEY')
+STATE_DIR = Path(os.environ.get('STATE_DIRECTORY', '/var/lib/private-file-browser'))
+STATE_DIR.mkdir(parents=True,exist_ok=True)
+SETTINGS_FILE = STATE_DIR / 'preview-settings.json'
+DEFAULT_EXTENSIONS = [
+    'yaml','yml','json','xml','csv','tsv','txt','log','md','markdown','ini','conf','toml',
+    'py','js','mjs','cjs','ts','tsx','jsx','sh','bash','zsh','sql','env','properties',
+    'go','java','c','h','cpp','hpp','rs','rb','php','css','scss','less','dockerfile','makefile'
+]
+SUPPORTED_EXTENSIONS = sorted(set(DEFAULT_EXTENSIONS))
+DEFAULT_SETTINGS = {'extensions': DEFAULT_EXTENSIONS, 'max_mb': 5, 'highlight': True, 'line_numbers': True}
+
+def load_settings():
+    try:
+        data = json.loads(SETTINGS_FILE.read_text('utf-8'))
+        exts = data.get('extensions', DEFAULT_SETTINGS['extensions'])
+        if not isinstance(exts, list): raise ValueError()
+        exts = sorted({str(x).lower().lstrip('.') for x in exts if re.fullmatch(r'[a-zA-Z0-9_+-]{1,32}', str(x).lstrip('.'))})
+        max_mb = max(1, min(50, int(data.get('max_mb', 5))))
+        return {'extensions': exts, 'max_mb': max_mb,
+                'highlight': bool(data.get('highlight', True)),
+                'line_numbers': bool(data.get('line_numbers', True))}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return DEFAULT_SETTINGS.copy()
+
+SETTINGS = load_settings()
+MODES = {k: os.environ.get(k.upper() + '_MODE', default).lower() for k, default in {
+    'html':'inline','pdf':'inline','image':'inline','video':'inline','audio':'inline','text':'inline','default':'download'}.items()}
+if any(v not in {'inline','download'} for v in MODES.values()):
+    raise RuntimeError('文件类型策略只能设置为 inline 或 download')
+
+from werkzeug.security import check_password_hash
+import sqlite3, time, shutil
+from datetime import timedelta
+app.secret_key = os.environ['SESSION_SECRET']
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict', PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+ADMIN_USER=os.environ.get('ADMIN_USER','admin')
+ADMIN_HASH=os.environ['ADMIN_PASSWORD_HASH']
+
+def db():
+    c=sqlite3.connect(STATE_DIR/'manager.sqlite3',timeout=15)
+    c.execute('CREATE TABLE IF NOT EXISTS shares (digest TEXT PRIMARY KEY, path TEXT NOT NULL, expires INTEGER NOT NULL, identity TEXT NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS trash (id TEXT PRIMARY KEY, path TEXT NOT NULL, created INTEGER NOT NULL)')
+    c.commit(); return c
+
+def csrf():
+    return session.get('csrf','')
+app.jinja_env.globals['csrf']=csrf
+
+@app.before_request
+def authenticate():
+    global SETTINGS
+    SETTINGS=load_settings()
+    g.can_write=False; g.key=''; g.shared=False
+    if request.endpoint=='login': return
+    keys=request.args.getlist('key')
+    if keys:
+        if len(keys)!=1 or request.method not in ('GET','HEAD'): abort(403)
+        k=keys[0]; g.key=k
+        if request.endpoint not in ('browse','preview_text'): abort(403)
+        if hmac.compare_digest(k.encode(),KEY.encode()) and os.environ.get('LEGACY_ACCESS','false')=='true': return
+        with db() as c:
+            row=c.execute('SELECT path,expires,identity FROM shares WHERE digest=?',(hashlib.sha256(k.encode()).hexdigest(),)).fetchone()
+        if not row or (row[1] != -1 and row[1] <= time.time()) or request.view_args.get('path','')!=row[0]: abort(403)
+        p=resolve(row[0]); st=p.stat()
+        if not p.is_file() or row[2]!=f"{st.st_dev}:{st.st_ino}": abort(403)
+        g.shared=True; return
+    if session.get('auth')!=hashlib.sha256(ADMIN_HASH.encode()).hexdigest():
+        if request.method=='GET': return redirect(url_for('login'))
+        abort(403)
+    g.can_write=True
+    if request.method=='POST':
+        if request.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'): abort(403)
+        if not csrf() or not hmac.compare_digest(request.form.get('csrf',''),csrf()): abort(403)
+        if request.endpoint!='create_item' and (request.content_length is None or request.content_length>4*1024*1024): abort(413)
+
+@app.after_request
+def headers(response):
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    if 'Content-Security-Policy' not in response.headers:
+        response.headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; media-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    return response
+
+def resolve(path):
+    try:
+        p = ROOT
+        for part in Path(path).parts:
+            if part in ('..', '.') or part.startswith('.') or part == '/': abort(404)
+            p = p / part
+            if p.is_symlink(): abort(404)
+        p = p.resolve(strict=True)
+        if not p.is_relative_to(ROOT): abort(404)
+        return p
+    except (OSError, RuntimeError, ValueError):
+        abort(404)
+
+def with_key(endpoint, **kwargs):
+    return url_for(endpoint, **({'key':g.key} if g.key else {}), **kwargs)
+
+def human_size(n):
+    for unit in ['B','KB','MB','GB','TB']:
+        if n < 1024 or unit == 'TB': return f'{n:.1f} {unit}'
+        n /= 1024
+
+BASE_STYLE = '''*{box-sizing:border-box}body{margin:0;background:#f7f8fa;color:#191919;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}main{max-width:980px;margin:36px auto;padding:0 24px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:8px 0 22px;border-bottom:1px solid #e8e8e8}h1{font-size:22px;letter-spacing:-.35px;margin:2px 0 0;font-weight:650}small,.muted{color:#777}section{background:#fff;border:1px solid #e8e8e8;border-radius:18px;padding:22px 20px;margin-top:18px;box-shadow:0 2px 8px #00000005}a{color:inherit;text-decoration:none}a:hover{color:#245cb5}button,.button{border:1px solid #e5e5e5;border-radius:999px;background:#fff;color:#242424;padding:9px 14px;font:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:.15s ease}button:hover,.button:hover{background:#f5f6f7;border-color:#d5d5d5}button.primary,.button.primary{background:#191919;color:white;border-color:#191919}button.primary:hover,.button.primary:hover{background:#383838}input{padding:10px 12px;border:1px solid #e6e6e6;border-radius:10px;font:inherit;min-width:0}input:focus{outline:3px solid #19191912;border-color:#999}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:13px 10px;border-bottom:1px solid #eee;overflow-wrap:anywhere}th{color:#777;font-size:12px;font-weight:550}footer{margin-top:17px;color:#777;font-size:13px}.pill{background:#f3f4f5;color:#555;padding:6px 10px;border-radius:20px;font-size:12px}.toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.field{display:flex;gap:8px;align-items:center}.hint{font-size:13px;color:#777}@media(max-width:650px){main{margin:16px auto;padding:0 12px}section{padding:15px 12px;border-radius:14px}header{padding-bottom:16px}h1{font-size:20px}td,th{padding:10px 5px} .hide-mobile{display:none}}'''
+
+BROWSE_PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>我的文件 · Private File Manager</title><style>'''+BASE_STYLE+'''nav{font-size:13px;color:#666;margin:0 0 18px}.head-title{display:flex;gap:12px;align-items:center}.brand-icon{width:38px;height:38px;border:1px solid #e8e8e8;border-radius:12px;display:grid;place-items:center;font-size:19px}.subtitle{font-size:13px;color:#777;margin-top:2px}.top-links{display:flex;gap:7px;flex-wrap:wrap;margin:18px 0}.top-links a{padding:7px 9px;color:#666;font-size:13px;border-radius:8px}.top-links a:hover{background:#f5f5f5;color:#222}.search-wrap{position:relative;margin:18px 0}.search-wrap:before{content:'⌕';position:absolute;left:13px;top:8px;color:#888;font-size:20px}.search-wrap input{width:100%;padding-left:38px;background:#fafafa;border:0}.create-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:16px 0}.upload-form{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.upload-form input[type=file]{max-width:250px;background:#fafafa;font-size:13px;padding:7px}.upload-progress{display:none;width:min(100%,520px);padding:12px 14px;border:1px solid #e8e8e8;border-radius:12px;background:#fbfbfb}.upload-progress.active{display:block}.upload-progress progress{display:block;width:100%;height:8px;margin:8px 0;accent-color:#191919}.upload-progress .progress-meta{display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#666}.create-form{display:flex;gap:8px;flex-wrap:wrap}.create-form input[name=name]{width:220px}.note{font-size:12px;color:#888;width:100%;padding-left:2px}.file-table{margin-top:16px}.file-table th:first-child{width:52%}.file-table th:nth-child(2){width:12%}.file-table td:last-child{white-space:nowrap;color:#666;font-size:13px}.row-menu{display:inline-block;position:relative;white-space:normal}.row-menu summary{list-style:none;cursor:pointer;display:inline-flex;padding:6px 10px;border:1px solid #e8e8e8;border-radius:999px;background:#fff;color:#555}.row-menu summary::-webkit-details-marker{display:none}.row-menu[open] .row-panel{position:absolute;z-index:5;right:0;top:36px;width:min(340px,85vw);padding:14px;background:#fff;border:1px solid #e6e6e6;border-radius:14px;box-shadow:0 12px 32px #0002;display:grid;gap:10px}.row-panel form{display:grid;grid-template-columns:1fr auto;gap:6px}.row-panel input{width:100%;font-size:12px;padding:8px}.row-panel button{font-size:12px;padding:7px 10px}.row-panel label{font-size:11px;color:#888;grid-column:1/-1}.file-name{display:flex;align-items:center;gap:12px;min-width:0}.file-icon{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:#f2f4f7;color:#5b6573;flex:none}.file-icon.folder{background:#fff6e8;color:#d69a2d}.file-icon.code{background:#f0f2ff;color:#6875dc}.file-icon.web{background:#fff1eb;color:#e7834f}.file-label{min-width:0}.file-label a{font-weight:550;display:block;overflow:hidden;text-overflow:ellipsis}.file-label small{display:block;font-size:12px;margin-top:2px}.file-table tbody tr:hover{background:#fcfcfc}.logout{padding:7px 11px}.empty{padding:42px 12px;text-align:center;color:#888}.empty b{display:block;color:#444;margin-bottom:5px}@media(max-width:650px){.file-table th:nth-child(2),.file-table td:nth-child(2),.file-table th:nth-child(3),.file-table td:nth-child(3){display:none}.file-table th:first-child{width:auto}.file-table td:last-child{white-space:normal}.create-form input[name=name]{width:100%}.upload-form input[type=file]{max-width:100%}}</style><main><header><div class="head-title"><div class="brand-icon">▱</div><div><h1>我的文件</h1><div class="subtitle">Private File Manager 3.0</div></div></div>{% if can_write %}<form method="post" action="{{url_for('logout')}}"><input type="hidden" name="csrf" value="{{csrf()}}"><button class="logout" aria-label="退出登录" title="退出登录">↗ 退出</button></form>{% else %}<span class="pill">只读访问</span>{% endif %}</header><section><nav><a href="{{root_url}}">我的文件</a>{% for name,rel in crumbs %} <span>›</span> <a href="{{browse_url(rel)}}">{{name}}</a>{% endfor %}</nav>{% if can_write %}<div class="create-tools"><form class="upload-form" id="upload-form" method="post" enctype="multipart/form-data" action="{{create_url}}"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="token" value="{{create_token}}"><input type="hidden" name="directory" value="{{current_dir}}"><input type="hidden" name="operation" value="upload"><input type="file" name="files" multiple required aria-label="选择要上传的文件"><button class="primary" type="submit" id="upload-button">↑ 上传</button></form><div class="upload-progress" id="upload-progress" aria-live="polite"><div class="progress-meta"><span id="upload-status">准备上传…</span><span id="upload-percent">0%</span></div><progress id="upload-meter" max="100" value="0"></progress></div>{% if can_create %}<form class="create-form" method="post" action="{{create_url}}"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="token" value="{{create_token}}"><input type="hidden" name="directory" value="{{current_dir}}"><input name="name" placeholder="新建名称" required maxlength="255" aria-label="新建文件或文件夹名称"><button name="operation" value="mkdir">▱ 新建文件夹</button><button name="operation" value="touch">＋ 新建文件</button></form>{% endif %}<span class="note">当前目录 · 单文件最大 512 MiB · 不覆盖已有文件</span></div><div class="top-links"><a href="{{settings_url}}">⚙ 预览设置</a><a href="{{url_for('shares')}}">♧ 分享管理</a><a href="{{url_for('trash_page')}}">⌫ 回收站</a></div>{% endif %}<div class="search-wrap"><input id="search" placeholder="搜索当前目录中的文件" aria-label="搜索"></div><table class="file-table"><thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>{% for f in files %}<tr data-name="{{f.name|lower}}"><td><div class="file-name"><span class="file-icon {% if f.directory %}folder{% elif f.name.lower().endswith(('.yaml','.yml','.json','.py','.js','.sh','.toml')) %}code{% elif f.name.lower().endswith(('.html','.htm')) %}web{% endif %}">{% if f.directory %}▱{% elif f.name.lower().endswith(('.yaml','.yml','.json','.py','.js','.sh','.toml')) %}‹›{% elif f.name.lower().endswith(('.html','.htm')) %}⌘{% else %}▤{% endif %}</span><div class="file-label"><a href="{{browse_url(f.path)}}">{{f.name}}</a><small>{% if f.directory %}文件夹{% else %}文件{% endif %}</small></div></div></td><td>{{f.size}}</td><td>{{f.date}}</td><td>{% if f.directory %}<a href="{{browse_url(f.path)}}">打开</a>{% else %}<a href="{{f.open_url}}">{{f.open_label}}</a> · <a href="{{f.download_url}}">下载</a>{% if f.edit_url %} · <a href="{{f.edit_url}}">编辑</a>{% endif %}{% endif %}{% if can_write %} · <details class="row-menu"><summary>更多</summary><div class="row-panel"><form method="post" action="{{url_for('manage',path=f.path)}}"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="op" value="rename"><label>重命名</label><input name="name" value="{{f.name}}" required maxlength="255"><button>保存</button></form><form method="post" action="{{url_for('manage',path=f.path)}}"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="op" value="move"><label>移动到目录（相对文件根目录，留空为根目录）</label><input name="directory" placeholder="例如 Documents/Archive"><input type="hidden" name="name" value="{{f.name}}"><button>移动</button></form>{% if not f.directory %}<form method="post" action="{{url_for('manage',path=f.path)}}"><input type="hidden" name="csrf" value="{{csrf()}}"><input type="hidden" name="op" value="copy"><label>复制文件（输入副本名称）</label><input name="name" value="{{f.name}} - 副本" required maxlength="255"><button>复制</button></form>{% endif %}<a href="{{url_for('manage',path=f.path)}}">分享与回收站设置 →</a></div></details>{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="empty"><b>这个文件夹还是空的</b>上传文件或新建文件夹开始整理</td></tr>{% endfor %}</tbody></table><footer>共 {{files|length}} 个项目</footer></section></main><script>document.getElementById('search').addEventListener('input',e=>{for(const r of document.querySelectorAll('tr[data-name]'))r.hidden=!r.dataset.name.includes(e.target.value.toLowerCase())})</script><script>(function(){const form=document.getElementById('upload-form');if(!form)return;form.addEventListener('submit',e=>{e.preventDefault();const input=form.querySelector('input[type=file]'),files=input.files;if(!files.length)return;const xhr=new XMLHttpRequest(),data=new FormData(form),box=document.getElementById('upload-progress'),meter=document.getElementById('upload-meter'),pct=document.getElementById('upload-percent'),status=document.getElementById('upload-status'),button=document.getElementById('upload-button');box.classList.add('active');button.disabled=true;status.textContent='正在上传 '+files.length+' 个文件…';xhr.upload.onprogress=ev=>{if(ev.lengthComputable){const n=Math.round(ev.loaded/ev.total*100);meter.value=n;pct.textContent=n+'%';if(n>=100)status.textContent='上传完成，正在保存…'}};xhr.onload=()=>{if(xhr.status>=200&&xhr.status<400){status.textContent='完成';window.location.assign(xhr.responseURL||window.location.href)}else{status.textContent='上传失败（HTTP '+xhr.status+'），请检查文件大小和目录权限';button.disabled=false}};xhr.onerror=()=>{status.textContent='连接中断。请检查服务器状态、网络和服务器可用空间后重试';button.disabled=false};xhr.ontimeout=()=>{status.textContent='上传超时，请确认服务器代理超时设置后重试';button.disabled=false};xhr.onabort=()=>{status.textContent='上传已取消';button.disabled=false};xhr.timeout=900000;xhr.open('POST',form.action);xhr.send(data)})})();</script></html>'''
+
+PREVIEW_PAGE = r'''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{name}} - 在线预览</title><style>'''+BASE_STYLE+r'''pre{white-space:pre;overflow:auto;background:#101827;color:#e5edf8;padding:18px;border-radius:10px;line-height:1.65;font:13px ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2}.toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}.line{display:flex}.ln{display:inline-block;min-width:42px;padding-right:14px;text-align:right;color:#718096;user-select:none}.code{white-space:pre}.hint{font-size:13px;color:#64748b}.tok-key{color:#8ecbff}.tok-str{color:#a7e3a1}.tok-comment{color:#8b98aa}.tok-bool{color:#e6bd78}.tok-num{color:#d6a8ff}</style><main><header><div><small>ONLINE PREVIEW · {{ext|upper}}</small><h1>{{name}}</h1></div><span class="pill">在线预览</span></header><section><div class="toolbar"><a href="{{back_url}}">← 返回文件列表</a><a href="{{download_url}}">下载原文件</a>{% if edit_url %}<a href="{{edit_url}}">编辑文件</a>{% endif %}<button id="copy">复制全部内容</button></div><p class="hint">{{size}} · UTF-8 文本 · 不执行文件内容</p><pre id="source">{% for line in lines %}<span class="line">{% if line_numbers %}<span class="ln">{{loop.index}}</span>{% endif %}<span class="code">{{line}}</span></span>{% endfor %}</pre></section></main><script>document.getElementById('copy').addEventListener('click',async()=>{try{await navigator.clipboard.writeText({{content_json|tojson}});document.getElementById('copy').textContent='已复制'}catch(e){document.getElementById('copy').textContent='复制失败'}})</script><script>for(const el of document.querySelectorAll('.code')){const s=el.textContent;const esc=x=>x.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');const re=/(#.*$|\/\/.*$|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\b(?:true|false|null|yes|no|on|off)\b|\b\d+(?:\.\d+)?\b|^[ \t]*[\w.-]+(?=\s*:))/gim;let out='',last=0;for(const m of s.matchAll(re)){out+=esc(s.slice(last,m.index));const t=m[0],c=/^(#|\/\/)/.test(t)?'tok-comment':/^[\"']/.test(t)?'tok-str':/^(true|false|null|yes|no|on|off)$/i.test(t)?'tok-bool':/^\d/.test(t)?'tok-num':'tok-key';out+='<span class="'+c+'">'+esc(t)+'</span>';last=m.index+t.length}el.innerHTML=out+esc(s.slice(last))}</script></html>'''
+
+SETTINGS_PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>在线预览设置</title><style>'''+BASE_STYLE+'''label.item{display:inline-flex;align-items:center;gap:7px;padding:9px 12px;border:1px solid #e2e8f0;border-radius:9px;margin:5px 5px 5px 0}input[type=checkbox]{width:17px;height:17px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px} .field{display:flex;align-items:center;gap:12px;margin:15px 0}</style><main><header><div><small>ADMINISTRATION</small><h1>在线预览设置</h1></div><a href="{{back_url}}">返回文件库</a></header><form method="post" action="{{save_url}}"><input type="hidden" name="csrf" value="{{csrf()}}"><section><h3>允许在线预览的文件扩展名</h3><p class="muted">勾选后，文件将使用安全的纯文本/代码阅读器打开，不会执行文件内容。</p><div class="grid">{% for ext in supported %}<label class="item"><input type="checkbox" name="extensions" value="{{ext}}" {% if ext in selected %}checked{% endif %}> .{{ext}}</label>{% endfor %}</div><div class="field"><label>新增扩展名 <input name="extra_extensions" placeholder="例如: go, r, cfg"></label></div><div class="field"><label for="max_mb">单个文件最大预览大小（MB）</label><input id="max_mb" name="max_mb" type="number" min="1" max="50" value="{{max_mb}}"></div><div class="field"><label><input type="checkbox" name="line_numbers" {% if line_numbers %}checked{% endif %}> 显示行号</label></div><p class="hint">HTML/HTM 仍使用独立沙箱预览，不进入普通文本阅读器。图片、视频、音频和 PDF 继续使用浏览器原生预览策略。</p><button type="submit">保存预览设置</button></section></form></main></html>'''
+
+@app.route('/_settings', methods=['GET','POST'])
+def settings_page():
+    if not g.can_write: abort(403)
+    global SETTINGS
+    if request.method == 'POST':
+        selected = request.form.getlist('extensions') + re.split(r"[,\s]+", request.form.get("extra_extensions", ""))
+        selected = sorted({x.lower().lstrip('.') for x in selected if re.fullmatch(r'[a-zA-Z0-9_+-]{1,32}', x.lstrip('.'))})
+        try: max_mb = max(1, min(50, int(request.form.get('max_mb','5'))))
+        except ValueError: max_mb = 5
+        SETTINGS = {'extensions':selected,'max_mb':max_mb,'highlight':True,'line_numbers':request.form.get('line_numbers') == 'on'}
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(SETTINGS, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.chmod(tmp, 0o600); tmp.replace(SETTINGS_FILE)
+        return redirect(with_key('settings_page'))
+    return render_template_string(SETTINGS_PAGE, supported=sorted(set(SUPPORTED_EXTENSIONS) | set(SETTINGS['extensions'])), selected=SETTINGS['extensions'], max_mb=SETTINGS['max_mb'], line_numbers=SETTINGS['line_numbers'], back_url=with_key('browse'), save_url=with_key('settings_page'))
+
+@app.route('/_preview/<path:path>')
+def preview_text(path):
+    p = resolve(path)
+    if not p.is_file(): abort(404)
+    ext = p.suffix.lower().lstrip('.')
+    if ext not in SETTINGS['extensions'] or ext in {'html','htm'}: abort(404)
+    if p.stat().st_size > SETTINGS['max_mb'] * 1024 * 1024: abort(413, '文件超过在线预览大小限制')
+    try: content = p.read_text(encoding='utf-8-sig')
+    except UnicodeDecodeError: abort(415, '文件不是有效的 UTF-8 文本')
+    except OSError: abort(404)
+    lines = content.splitlines() or ['']
+    return render_template_string(PREVIEW_PAGE, name=p.name, ext=ext, lines=lines, line_numbers=SETTINGS['line_numbers'], content_json=content, edit_url=with_key('edit_text',path=path) if editable(p) else None, size=human_size(p.stat().st_size), back_url=with_key('browse', path=path) if g.shared else with_key('browse', path=p.parent.relative_to(ROOT).as_posix() if p.parent != ROOT else ''), download_url=with_key('browse', path=path, download=1))
+
+@app.route('/', defaults={'path':''})
+@app.route('/<path:path>')
+def browse(path):
+    p = resolve(path)
+    if g.shared and not p.is_file(): abort(404)
+    if p.is_file():
+        ext = p.suffix.lower().lstrip('.')
+        mime = mimetypes.guess_type(p.name)[0] or 'application/octet-stream'
+        if ext in {'html','htm'}:
+            mode = MODES['html']
+            if mode == 'inline' and request.args.get('download') != '1':
+                response = send_file(p, mimetype='text/html; charset=utf-8', as_attachment=False, conditional=True)
+                response.headers['Content-Security-Policy'] = "sandbox; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+                response.headers['Content-Disposition'] = 'inline'
+                return response
+        elif mime == 'application/pdf': mode = MODES['pdf']
+        elif mime.startswith('image/'): mode = MODES['image']
+        elif mime.startswith('video/'): mode = MODES['video']
+        elif mime.startswith('audio/'): mode = MODES['audio']
+        else: mode = MODES['default']
+        if ext in SETTINGS['extensions'] and ext not in {'html','htm'} and request.args.get('download') != '1':
+            return redirect(with_key('preview_text', path=path))
+        force = request.args.get('download') == '1' or mode == 'download' or mime == 'image/svg+xml'
+        inline_types = ('image/','video/','audio/')
+        return send_file(p, mimetype=mime if mime.startswith(inline_types) or mime == 'application/pdf' else 'application/octet-stream', as_attachment=force, conditional=True)
+    if not p.is_dir(): abort(404)
+    files=[]
+    try:
+        for child in p.iterdir():
+            if child.name.startswith('.') or child.is_symlink(): continue
+            try:
+                if not (child.is_dir() or child.is_file()): continue
+                st=child.stat(); is_dir=child.is_dir(); rel=child.relative_to(ROOT).as_posix()
+                ext=child.suffix.lower().lstrip('.')
+                can_preview=not is_dir and (ext in SETTINGS['extensions'] or ext in {'html','htm'} or mimetypes.guess_type(child.name)[0] in {'application/pdf'} or (mimetypes.guess_type(child.name)[0] or '').startswith(('image/','video/','audio/')))
+                files.append({'name':child.name,'path':rel,'directory':is_dir,'size':'—' if is_dir else human_size(st.st_size),'date':datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M'),'open_url':with_key('browse',path=rel),'download_url':with_key('browse',path=rel,download=1),'open_label':'预览' if can_preview else '打开/下载','edit_url':with_key('edit_text',path=rel) if not is_dir and editable(child) else None})
+            except OSError: continue
+    except PermissionError: abort(403)
+    files.sort(key=lambda f:(not f['directory'],f['name'].casefold()))
+    parts=p.relative_to(ROOT).parts
+    crumbs=[(name,'/'.join(parts[:i+1])) for i,name in enumerate(parts)]
+    return render_template_string(BROWSE_PAGE, files=files, crumbs=crumbs, root_url=with_key('browse'), browse_url=lambda rel:with_key('browse',path=rel), settings_url=with_key('settings_page'), can_write=g.can_write, can_create=g.can_write and os.access(p,os.W_OK|os.X_OK), current_dir=path, create_url=with_key('create_item'), create_token=create_token(path))
+
+
+# 编辑仅允许已启用的文本扩展名及明确授权的路径。
+EDIT_ENABLED = os.environ.get('EDIT_ENABLED', 'false').lower() == 'true'
+EDIT_LIMIT = 1024 * 1024
+EDIT_EXTENSIONS = set(os.environ.get('EDIT_EXTENSIONS', 'yaml,yml,json,xml,csv,tsv,txt,log,md,ini,conf,toml,py,js,sh,sql,html,htm,css').lower().split(','))
+
+def editable(p):
+    return (g.can_write and EDIT_ENABLED and p.is_file() and p.suffix.lower().lstrip('.') in EDIT_EXTENSIONS
+            and p.stat().st_uid == os.getuid() and p.stat().st_size <= EDIT_LIMIT and os.access(p, os.W_OK) and os.access(p.parent, os.W_OK | os.X_OK))
+
+def edit_token(path):
+    return hmac.new(WRITE_KEY.encode(), ('edit:' + path).encode(), hashlib.sha256).hexdigest()
+
+EDIT_PAGE = """<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>编辑 {{name}}</title><style>"""+BASE_STYLE+"""textarea{width:100%;min-height:65vh;resize:vertical;background:#101827;color:#e5edf8;border:0;border-radius:10px;padding:18px;font:14px/1.6 ui-monospace,monospace;tab-size:2;white-space:pre;overflow:auto}.toolbar{display:flex;gap:15px;align-items:center;flex-wrap:wrap;margin:15px 0}</style><main><header><div><small>TEXT EDITOR</small><h1>{{name}}</h1></div><a href="{{back}}">取消 / 返回</a></header><section><p class=muted>UTF-8 · 保存前自动备份 · 不执行代码</p><form method=post action="{{action}}" id=editor><input type="hidden" name="csrf" value="{{csrf()}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=version value="{{version}}"><textarea name=content id=content spellcheck=false wrap=off></textarea><div class=toolbar><button type=submit>保存修改</button><span id=status>尚未修改</span></div></form></section></main><script>const e=document.getElementById('content'), initial={{content|tojson}};e.value=initial;let saving=false;e.addEventListener('input',()=>document.getElementById('status').textContent=e.value===initial?'尚未修改':'有未保存修改');document.getElementById('editor').addEventListener('submit',()=>saving=true);window.addEventListener('beforeunload',x=>{if(!saving&&e.value!==initial){x.preventDefault();x.returnValue=''}});e.addEventListener('keydown',x=>{if(x.key==='Tab'){x.preventDefault();e.setRangeText('  ',e.selectionStart,e.selectionEnd,'end');e.dispatchEvent(new Event('input'))}if((x.ctrlKey||x.metaKey)&&x.key==='s'){x.preventDefault();document.getElementById('editor').requestSubmit()}})</script></html>"""
+
+@app.route('/_edit/<path:path>', methods=['GET','POST'])
+def edit_text(path):
+    p = resolve(path)
+    if not editable(p): abort(403, '文件未授权编辑或超过 1 MB')
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (STATE_DIR / 'edit.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = resolve(path)
+        if not editable(p): abort(403)
+        try:
+            with p.open('rb') as f: old = f.read(EDIT_LIMIT + 1)
+            if len(old)>EDIT_LIMIT or b'\x00' in old: abort(415)
+            content = old.decode('utf-8-sig')
+        except UnicodeDecodeError: abort(415, '仅支持 UTF-8 文本')
+        version = hashlib.sha256(old).hexdigest()
+        if request.method == 'POST':
+            if request.content_length is None or request.content_length > 4*EDIT_LIMIT: abort(413)
+            if not hmac.compare_digest(request.form.get('token',''), edit_token(path)): abort(403)
+            if request.form.get('version') != version: abort(409, '文件已经被修改，请返回并重新打开编辑器')
+            if 'content' not in request.form: abort(400)
+            new = request.form['content'].replace('\r\n','\n').replace('\r','\n')
+            if b'\r\n' in old: new = new.replace('\n','\r\n')
+            data = (b'\xef\xbb\xbf' if old.startswith(b'\xef\xbb\xbf') else b'') + new.encode('utf-8')
+            if len(data)>EDIT_LIMIT or b'\x00' in data: abort(413)
+            if data != old:
+                backup = STATE_DIR / 'edit-backups' / hashlib.sha256(path.encode()).hexdigest()
+                backup.mkdir(parents=True, exist_ok=True, mode=0o700)
+                ident = datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(6)
+                with (backup / (ident+'.bak')).open('xb') as f: f.write(old)
+                with (backup / (ident+'.path')).open('x',encoding='utf-8') as f: f.write(path)
+                # Replace atomically; copy permission bits and ACL xattrs when possible.
+                fd,tmp = tempfile.mkstemp(prefix='.pfb-edit-',dir=p.parent)
+                try:
+                    with os.fdopen(fd,'wb') as f:
+                        f.write(data); f.flush(); os.fsync(f.fileno())
+                    st=p.stat()
+                    os.chmod(tmp,stat.S_IMODE(st.st_mode)&0o777)
+                    if st.st_uid != os.getuid() or st.st_gid != os.stat(tmp).st_gid:
+                        abort(403,'原子保存要求文件归 privatefiles 所有；请由管理员授权')
+                    for attr in os.listxattr(p):
+                        if attr.startswith('system.posix_acl_') or attr.startswith('user.'):
+                            os.setxattr(tmp,attr,os.getxattr(p,attr))
+                    if resolve(path).read_bytes()!=old: abort(409)
+                    os.replace(tmp,p)
+                finally:
+                    if os.path.exists(tmp): os.unlink(tmp)
+            return redirect(with_key('browse',path=path))
+        return render_template_string(EDIT_PAGE,name=p.name,content=content,version=version,token=edit_token(path),action=with_key('edit_text',path=path),back=with_key('browse',path=path))
+
+
+UPLOAD_LIMIT = 512 * 1024 * 1024
+
+def create_token(path):
+    return hmac.new(WRITE_KEY.encode(), ('create:'+path).encode(), hashlib.sha256).hexdigest()
+
+def valid_name(name):
+    if not name or name.startswith('.') or name in {'_settings','_create','_edit','_preview','_login','_logout','_manage','_shares','_trash'} or '/' in name or chr(92) in name or any(ord(c)<32 or ord(c)==127 for c in name) or len(name.encode())>255 or name.strip()!=name:
+        abort(400, '无效文件名称')
+    return name
+
+@app.post('/_create')
+def create_item():
+    if not g.can_write: abort(403)
+    path=request.form.get('directory','')
+    if not hmac.compare_digest(request.form.get('token',''),create_token(path)): abort(403)
+    p=resolve(path)
+    if not p.is_dir() or not os.access(p,os.W_OK|os.X_OK): abort(403,'目录没有写入权限')
+    op=request.form.get('operation')
+    if op not in {'upload','mkdir','touch'}: abort(400)
+    # Open directory without following symlinks in any component.
+    fd=os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        for part in p.relative_to(ROOT).parts:
+            nxt=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+            os.close(fd); fd=nxt
+        if op=='mkdir':
+            os.mkdir(valid_name(request.form.get('name','')),0o750,dir_fd=fd)
+        elif op=='touch':
+            name=valid_name(request.form.get('name',''))
+            os.close(os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o640,dir_fd=fd))
+        else:
+            files=request.files.getlist('files')
+            if not files or len(files)>50: abort(400,'请选择 1–50 个文件')
+            names=[valid_name(f.filename) for f in files]
+            if len(set(names))!=len(names): abort(409,'上传文件名称重复')
+            for name in names:
+                try: os.stat(name,dir_fd=fd,follow_symlinks=False)
+                except FileNotFoundError: continue
+                abort(409,'同名文件已存在')
+            for name,f in zip(names,files):
+                tmp='.pfb-upload-'+secrets.token_hex(16)
+                out=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o640,dir_fd=fd)
+                try:
+                    with os.fdopen(out,'wb') as dest:
+                        size=0
+                        while True:
+                            chunk=f.stream.read(1024*1024)
+                            if not chunk: break
+                            size+=len(chunk)
+                            if size>UPLOAD_LIMIT: abort(413)
+                            dest.write(chunk)
+                        dest.flush(); os.fsync(dest.fileno())
+                    os.link(tmp,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+                finally: os.unlink(tmp,dir_fd=fd)
+    except FileExistsError: abort(409,'同名文件或目录已存在；不会覆盖')
+    except PermissionError: abort(403,'目录没有写入权限')
+    except OSError: abort(400,'无法写入，请检查磁盘空间和目录权限')
+    finally: os.close(fd)
+    return redirect(with_key('browse',path=path))
+
+SHELL='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>'+BASE_STYLE+'</style><main><header><h1>{{ title }}</h1><a href="/">文件库</a></header><section>'
+def page(title,body,**kw): return render_template_string(SHELL+body+'</section></main></html>',title=title,**kw)
+TOKEN='<input type="hidden" name="csrf" value="{{csrf()}}">'
+MANAGE_PAGE = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>管理文件</title><style>"""+BASE_STYLE+''' .manage-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.manage-head h1{font-size:22px;overflow-wrap:anywhere}.manage-head a{color:#777;font-size:13px}.manage-card{margin-top:18px}.manage-section{padding:18px 0;border-bottom:1px solid #eee}.manage-section:last-child{border:0;padding-bottom:0}.manage-section h2{font-size:14px;margin:0 0 5px}.manage-section p{font-size:12px;color:#888;margin:0 0 13px}.manage-form{display:grid;grid-template-columns:1fr 1fr;gap:10px}.manage-form input,.manage-form select{width:100%;min-height:42px}.manage-form button{justify-self:start}.danger{color:#a13e35!important;border-color:#f1d3d0!important}.danger:hover{background:#fff7f6!important}@media(max-width:600px){.manage-form{grid-template-columns:1fr}.manage-head h1{font-size:18px}}</style><main><header class="manage-head"><div><small>FILE ACTIONS</small><h1>{{name}}</h1></div><a href="{{back_url}}">← 返回文件列表</a></header><section class="manage-card"><div class="manage-section"><h2>整理文件</h2><p>名称不能包含路径分隔符；目标目录相对共享根目录。</p><form class="manage-form" method="post">'''+TOKEN+'''<input type="hidden" name="op" value="rename"><input name="name" value="{{name}}" aria-label="新名称" required maxlength="255"><button>保存新名称</button></form><form class="manage-form" method="post" style="margin-top:10px">'''+TOKEN+'''<input type="hidden" name="op" value="move"><input name="directory" placeholder="目标目录，留空为根目录" aria-label="目标目录"><input type="hidden" name="name" value="{{name}}"><button>移动到目录</button></form>{% if file %}<form class="manage-form" method="post" style="margin-top:10px">'''+TOKEN+'''<input type="hidden" name="op" value="copy"><input name="name" value="{{name}} - 副本" aria-label="副本名称" required maxlength="255"><button>复制文件</button></form>{% endif %}</div>{% if file %}<div class="manage-section"><h2>只读分享</h2><p>分享链接仅能读取这个文件，可随时撤销。</p><form class="manage-form" method="post">'''+TOKEN+'''<input type="hidden" name="op" value="share"><select name="duration"><option value="24">1 天</option><option value="72">3 天</option><option value="168">7 天</option><option value="720">30 天</option><option value="permanent">永久有效</option></select><button>创建分享链接</button></form></div>{% endif %}<div class="manage-section"><h2>回收站</h2><p>项目将移入回收站，之后可以恢复或永久删除。</p><form method="post" onsubmit="return confirm('移入回收站？')">'''+TOKEN+'''<input type="hidden" name="op" value="trash"><button class="danger">移入回收站</button></form></div></section></main></html>'''
+LOGIN_PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>安全登录 · 私人文件库</title><style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% 0%,#f0f1f3 0,transparent 58%),#f8f8f7;color:#1b1b1b;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;display:grid;place-items:center;padding:24px}.login-shell{width:min(100%,420px)}.brand{display:flex;align-items:center;justify-content:center;gap:11px;margin-bottom:24px}.brand-mark{width:42px;height:42px;border:1px solid #e7e7e7;background:#fff;border-radius:14px;display:grid;place-items:center;font-size:20px;box-shadow:0 3px 12px #00000008}.brand-name{font-size:15px;font-weight:650;letter-spacing:-.2px}.brand-caption{font-size:12px;color:#858585;margin-top:1px}.card{background:#fff;border:1px solid #e8e8e8;border-radius:20px;padding:32px;box-shadow:0 16px 48px #0000000a}.eyebrow{font-size:11px;letter-spacing:1.5px;font-weight:650;color:#888}.card h1{font-size:24px;letter-spacing:-.55px;margin:5px 0 5px}.intro{color:#777;font-size:14px;margin:0 0 24px}.field{margin:16px 0}.field label{display:block;font-size:13px;font-weight:550;margin-bottom:7px}.field input{width:100%;height:46px;border:1px solid #e4e4e4;border-radius:11px;background:#fff;padding:0 13px;font:inherit;outline:none;transition:border-color .15s,box-shadow .15s}.field input:focus{border-color:#999;box-shadow:0 0 0 3px #1111110b}.field input::placeholder{color:#aaa}.submit{width:100%;height:46px;margin-top:8px;border:0;border-radius:11px;background:#191919;color:white;font-family:inherit;font-size:14px;font-weight:550;cursor:pointer;transition:background .15s,transform .15s}.submit:hover{background:#353535}.submit:active{transform:scale(.99)}.error{border:1px solid #f1d3d0;background:#fff7f6;color:#a13e35;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:16px}.secure{display:flex;justify-content:center;align-items:center;gap:7px;color:#888;font-size:12px;margin-top:18px}.lock{font-size:13px}.foot{text-align:center;color:#999;font-size:12px;margin-top:18px}@media(max-width:480px){body{padding:18px}.card{padding:26px 22px;border-radius:17px}}
+</style><main class="login-shell"><div class="brand"><div class="brand-mark">▱</div><div><div class="brand-name">私人文件库</div><div class="brand-caption">PRIVATE FILE MANAGER</div></div></div><section class="card"><div class="eyebrow">WELCOME BACK</div><h1>安全登录</h1><p class="intro">登录以管理你的文件和分享链接</p>{% if error %}<div class="error" role="alert">{{error}}</div>{% endif %}<form method="post" autocomplete="on">'''+TOKEN+'''<div class="field"><label for="username">用户名</label><input id="username" name="username" autocomplete="username" required placeholder="输入管理员用户名" autofocus></div><div class="field"><label for="password">密码</label><input id="password" type="password" name="password" autocomplete="current-password" required placeholder="输入登录密码"></div><button class="submit" type="submit">登录文件库</button></form><div class="secure"><span class="lock">▣</span>连接受保护 · 请确认通过 HTTPS 访问</div></section><div class="foot">你的文件仅对授权账户开放</div></main></html>'''
+@app.route('/_login',methods=['GET','POST'])
+def login():
+    # Persistent global throttling, independent of IP spoofing; deliberately small single-admin service.
+    if request.method=='POST':
+        if request.headers.get('Sec-Fetch-Site') in ('cross-site','same-site'): abort(403)
+        if not csrf() or not hmac.compare_digest(request.form.get('csrf',''),csrf()): abort(403)
+        with (STATE_DIR/'login.lock').open('a+') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            lock.seek(0); vals=json.loads(lock.read() or '[]'); vals=[v for v in vals if v>time.time()-300]
+            if len(vals)>=10: abort(429,'尝试过多，请五分钟后重试')
+            ok=check_password_hash(ADMIN_HASH,request.form.get('password','')[:1024]) and request.form.get('username')==ADMIN_USER
+            lock.seek(0); lock.truncate(); json.dump([] if ok else vals+[time.time()],lock); lock.flush()
+            if ok:
+                session.clear(); session.permanent=True; session['auth']=hashlib.sha256(ADMIN_HASH.encode()).hexdigest(); session['csrf']=secrets.token_urlsafe(32)
+                return redirect('/')
+        error='用户名或密码错误'
+    else: error=''
+    if not csrf(): session['csrf']=secrets.token_urlsafe(32)
+    return render_template_string(LOGIN_PAGE,error=error)
+
+@app.post('/_logout')
+def logout():
+    session.clear(); return redirect(url_for('login'))
+
+def parent_rel(p): return '' if p.parent==ROOT else p.parent.relative_to(ROOT).as_posix()
+
+@app.route('/_manage/<path:path>',methods=['GET','POST'])
+def manage(path):
+    if not g.can_write: abort(403)
+    p=resolve(path)
+    if p==ROOT: abort(400)
+    if request.method=='POST':
+        op=request.form.get('op')
+        if op=='share':
+            if not p.is_file(): abort(400,'只支持单文件分享')
+            duration=request.form.get('duration','24')
+            if duration=='permanent': expires=-1
+            else:
+                try: hours=int(duration)
+                except ValueError: abort(400)
+                if not 1<=hours<=720: abort(400)
+                expires=int(time.time()+hours*3600)
+            token=secrets.token_urlsafe(32)
+            with db() as c: c.execute('INSERT INTO shares VALUES (?,?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),path,expires,f'{p.stat().st_dev}:{p.stat().st_ino}'))
+            link=os.environ.get('PFB_PUBLIC_URL', '').rstrip('/') + url_for('browse',path=path,key=token)
+            return page('分享链接已生成','<p>请复制链接，密钥只显示一次。分享者只有该文件的读取权限。</p><textarea readonly style="width:100%;height:100px">{{link}}</textarea><p><a href="{{url_for(\'shares\')}}">分享管理</a></p>',link=link)
+        with (STATE_DIR/'edit.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            p=resolve(path); old_parent=parent_rel(p)
+            try:
+                if op=='trash':
+                    # Hidden trash directory within shared filesystem, not routable.
+                    trash=ROOT/'.pfb-trash'; trash.mkdir(mode=0o700,exist_ok=True)
+                    if trash.is_symlink() or trash.stat().st_uid!=os.getuid(): abort(403)
+                    ident=secrets.token_hex(20); os.rename(p,trash/ident)
+                    try:
+                        with db() as c: c.execute('INSERT INTO trash VALUES (?,?,?)',(ident,path,int(time.time())))
+                    except Exception:
+                        os.rename(trash/ident,p); raise
+                elif op in ('rename','move','copy'):
+                    dest= p.parent if op=='rename' else resolve(request.form.get('directory',''))
+                    if not dest.is_dir(): abort(400)
+                    name=valid_name(request.form.get('name','') or p.name); target=dest/name
+                    if target.exists() or target.is_symlink(): abort(409,'目标已存在')
+                    if target.is_relative_to(p): abort(400,'不能移动到自身子目录')
+                    if op=='copy':
+                        if not p.is_file(): abort(400,'复制暂支持单文件')
+                        with p.open('rb') as src, target.open('xb') as out: shutil.copyfileobj(src,out)
+                    else: os.rename(p,target)
+                else: abort(400)
+                if op!='copy':
+                    with db() as c: c.execute('DELETE FROM shares WHERE path=? OR substr(path,1,?)=?',(path,len(path)+1,path+'/'))
+            except OSError: abort(403,'操作失败，请检查权限、磁盘或文件系统')
+        return redirect(url_for('browse',path=old_parent))
+    return render_template_string(MANAGE_PAGE, name=p.name, file=p.is_file(), back_url=url_for('browse',path=parent_rel(p)))
+
+@app.route('/_shares',methods=['GET','POST'])
+def shares():
+    if not g.can_write: abort(403)
+    with db() as c:
+        if request.method=='POST': c.execute('DELETE FROM shares WHERE digest=?',(request.form.get('id',''),)); return redirect(url_for('shares'))
+        rows=c.execute('SELECT digest,path,expires FROM shares ORDER BY expires DESC').fetchall()
+    return page('分享管理','<table><tr><th>文件</th><th>有效期</th><th></th></tr>{% for id,path,expiry in rows %}<tr><td>{{path}}</td><td>{{expiry}}</td><td><form method="post">'+TOKEN+'<input type="hidden" name="id" value="{{id}}"><button>撤销</button></form></td></tr>{% endfor %}</table>',rows=[(i,p,'永久有效' if e == -1 else datetime.fromtimestamp(e).isoformat(sep=' ',timespec='minutes')) for i,p,e in rows])
+
+@app.route('/_trash',methods=['GET','POST'])
+def trash_page():
+    if not g.can_write: abort(403)
+    with (STATE_DIR/'edit.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        with db() as c:
+            if request.method=='POST':
+                ident=request.form.get('id',''); row=c.execute('SELECT path FROM trash WHERE id=?',(ident,)).fetchone()
+                if not row or not re.fullmatch('[0-9a-f]{40}',ident): abort(404)
+                src=ROOT/'.pfb-trash'/ident
+                if src.parent.is_symlink() or src.is_symlink(): abort(403)
+                try:
+                    if request.form.get('op')=='restore':
+                        rel=Path(row[0]); dest=resolve('' if str(rel.parent)=='.' else str(rel.parent))/rel.name
+                        if dest.exists() or dest.is_symlink(): abort(409,'原位置已有同名文件')
+                        os.rename(src,dest)
+                    elif request.form.get('op')=='purge':
+                        if src.is_dir(): shutil.rmtree(src)
+                        else: src.unlink()
+                    else: abort(400)
+                except OSError: abort(403,'恢复或删除失败')
+                c.execute('DELETE FROM trash WHERE id=?',(ident,)); return redirect(url_for('trash_page'))
+            rows=c.execute('SELECT id,path,created FROM trash ORDER BY created DESC').fetchall()
+    return page('回收站','<table>{% for id,path,created in rows %}<tr><td>{{path}}</td><td><form method="post">'+TOKEN+'<input type="hidden" name="id" value="{{id}}"><button name="op" value="restore">恢复</button> <button name="op" value="purge" onclick="return confirm(\'永久删除，无法恢复？\')">永久删除</button></form></td></tr>{% endfor %}</table>',rows=rows)
