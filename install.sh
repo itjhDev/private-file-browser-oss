@@ -90,7 +90,24 @@ ReadWritePaths=$SHARED_ROOT
 [Install]
 WantedBy=multi-user.target
 EOF
+cat > /etc/systemd/system/private-file-browser-cleanup.service <<'EOF'
+[Service]
+Type=oneshot
+User=privatefiles
+WorkingDirectory=/opt/private-file-browser
+EnvironmentFile=/etc/private-file-browser.env
+ExecStart=/opt/private-file-browser/venv/bin/flask --app app expire-trash
+NoNewPrivileges=true
+EOF
+cat > /etc/systemd/system/private-file-browser-cleanup.timer <<'EOF'
+[Timer]
+OnCalendar=hourly
+Persistent=true
+[Install]
+WantedBy=timers.target
+EOF
 systemctl daemon-reload
+systemctl enable --now private-file-browser-cleanup.timer
 systemctl enable --now private-file-browser
 systemctl restart private-file-browser
 SITE=/etc/nginx/sites-available/private-file-browser
